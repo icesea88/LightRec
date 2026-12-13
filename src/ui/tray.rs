@@ -35,6 +35,20 @@ impl Tray {
     }
 }
 impl Ui {
+    pub(super) unsafe fn notify(&self, title: &str, path: &std::path::Path) {
+        let mut data = Tray::data(self.hwnd);
+        data.uFlags = NIF_INFO;
+        for (p, c) in data.szInfoTitle[..63].iter_mut().zip(title.encode_utf16()) {
+            *p = c
+        }
+        for (p, c) in data.szInfo[..255]
+            .iter_mut()
+            .zip(path.to_string_lossy().encode_utf16())
+        {
+            *p = c
+        }
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
     pub(super) unsafe fn refresh_tray(&mut self, force: bool) -> bool {
         let state = match &self.run {
             None => "就绪".to_string(),
@@ -52,7 +66,26 @@ impl Ui {
         } else {
             "快捷键未注册".into()
         };
-        let tip = format!("轻录 LightRec  ·  {state}  ·  {key}");
+        let state = if self.rolling() {
+            state.replace("录制中", "回放中")
+        } else {
+            state
+        };
+        let key = if self.rolling() {
+            if self.replay.bound {
+                format!("保存 {}", key_label(self.replay.key))
+            } else {
+                "保存键未注册".into()
+            }
+        } else {
+            format!("录屏 {key}")
+        };
+        let shot = if self.shots.bound {
+            key_label(self.shots.key)
+        } else {
+            "未注册".into()
+        };
+        let tip = format!("轻录  ·  {state}  ·  {key}  ·  截图 {shot}");
         if !force && self.tray.added && self.tray.last == tip {
             return true;
         }
@@ -76,6 +109,9 @@ impl Ui {
         if !self.refresh_tray(true) {
             return false;
         }
+        if manual {
+            self.shots.return_to_panel = false;
+        }
         self.tray.manual |= manual;
         self.page = Page::Home;
         ShowWindow(self.hwnd, SW_HIDE);
@@ -92,12 +128,20 @@ impl Ui {
         }
         match cmd {
             1 => self.restore(),
-            2 if self.run.is_none() && self.page == Page::Home => self.toggle(),
-            3 if self.run.is_some() => self.toggle(),
-            4 => self.open_folder(),
+            2 if self.run.is_none() && self.page == Page::Home => self.toggle(false),
+            3 if self.run.is_some() => self.toggle(false),
+            4 => self.open_folder(Kind::Video),
             5 if self.run.is_none() => {
                 self.restore();
-                self.select_folder()
+                self.select_folder(Kind::Video)
+            }
+            7 => self.start_shot(),
+            8 => self.open_folder(Kind::Shot),
+            9 => self.save_clip(),
+            10 => self.open_folder(Kind::Replay),
+            11 if self.run.is_none() || self.rolling() => {
+                self.tab = Kind::Replay;
+                self.toggle(true)
             }
             6 => {
                 PostMessageW(self.hwnd, EXIT, WPARAM(0), LPARAM(0));
@@ -117,7 +161,19 @@ pub(super) unsafe fn show_menu(h: HWND) {
         };
         AppendMenuW(menu, MF_STRING, 1, w!("显示轻录"))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-        if let Some(job) = &u.run {
+        if u.rolling() {
+            AppendMenuW(
+                menu,
+                if u.replay.saving {
+                    MF_GRAYED
+                } else {
+                    MF_STRING
+                },
+                9,
+                w!("保存最近回放"),
+            )?;
+            AppendMenuW(menu, MF_STRING, 11, w!("关闭即时回放"))?;
+        } else if let Some(job) = &u.run {
             if job.stop.load(Ordering::Relaxed) {
                 AppendMenuW(menu, MF_GRAYED, 3, w!("正在保存…"))?
             } else {
@@ -135,7 +191,32 @@ pub(super) unsafe fn show_menu(h: HWND) {
                 w!("开始录制"),
             )?;
         }
-        AppendMenuW(menu, MF_STRING, 4, w!("打开目录"))?;
+        if u.run.is_none() {
+            AppendMenuW(
+                menu,
+                if u.page == Page::Home {
+                    MF_STRING
+                } else {
+                    MF_GRAYED
+                },
+                11,
+                w!("开启即时回放"),
+            )?;
+        }
+        AppendMenuW(
+            menu,
+            if u.page == Page::Home && !u.shots.busy() {
+                MF_STRING
+            } else {
+                MF_GRAYED
+            },
+            7,
+            w!("立即截图"),
+        )?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+        AppendMenuW(menu, MF_STRING, 8, w!("打开截图目录"))?;
+        AppendMenuW(menu, MF_STRING, 10, w!("打开回放目录"))?;
+        AppendMenuW(menu, MF_STRING, 4, w!("打开录像目录"))?;
         AppendMenuW(
             menu,
             if u.run.is_none() {
@@ -144,14 +225,16 @@ pub(super) unsafe fn show_menu(h: HWND) {
                 MF_GRAYED
             },
             5,
-            w!("更改目录…"),
+            w!("更改录像目录…"),
         )?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
         AppendMenuW(
             menu,
             MF_STRING,
             6,
-            if u.run.is_some() {
+            if u.rolling() {
+                w!("关闭回放并退出")
+            } else if u.run.is_some() {
                 w!("保存并退出")
             } else {
                 w!("退出轻录")

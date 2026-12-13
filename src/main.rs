@@ -5,6 +5,10 @@ mod logic;
 #[cfg(windows)]
 mod record;
 #[cfg(windows)]
+mod replay;
+#[cfg(windows)]
+mod screenshot;
+#[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod video;

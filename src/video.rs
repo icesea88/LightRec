@@ -208,19 +208,7 @@ impl Drop for Capture {
 }
 impl Capture {
     pub unsafe fn open(target: Target, fps: u32) -> Result<Self> {
-        if !GraphicsCaptureSession::IsSupported()? {
-            return Err(Error::new(E_FAIL, "当前会话不支持 Windows 图形捕获"));
-        }
-        let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
-        let item: GraphicsCaptureItem = match target {
-            Target::Window(id, _) => {
-                if !target.valid() || IsIconic(HWND(id as _)).as_bool() {
-                    return Err(Error::new(E_FAIL, "请先还原窗口或重新选择窗口"));
-                }
-                interop.CreateForWindow(HWND(id as _))?
-            }
-            Target::Screen(id, _) => interop.CreateForMonitor(HMONITOR(id as _))?,
-        };
+        let item = capture_item(target)?;
         let size = item.Size()?;
         let (x, y, w, h) = match target {
             Target::Screen(_, Some(r)) => r,
@@ -253,22 +241,7 @@ impl Capture {
             front: 0,
             back: 1,
         };
-        let (mut dev, mut ctx) = (None, None);
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut dev),
-            None,
-            Some(&mut ctx),
-        )?;
-        let dev = dev.ok_or(Error::from(E_FAIL))?;
-        let ctx = ctx.ok_or(Error::from(E_FAIL))?;
-        let device: IDirect3DDevice =
-            CreateDirect3D11DeviceFromDXGIDevice(&dev.cast::<IDXGIDevice>()?)?.cast()?;
+        let (dev, ctx, device) = d3d_device()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, PIX, 2, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan {
@@ -407,4 +380,101 @@ impl Capture {
         self.ctx.Unmap(&self.stage, 0);
         Ok(true)
     }
+}
+
+unsafe fn capture_item(target: Target) -> Result<GraphicsCaptureItem> {
+    if !GraphicsCaptureSession::IsSupported()? {
+        return Err(Error::new(E_FAIL, "当前会话不支持 Windows 图形捕获"));
+    }
+    let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
+    let item: GraphicsCaptureItem = match target {
+        Target::Window(id, _) => {
+            if !target.valid() || IsIconic(HWND(id as _)).as_bool() {
+                return Err(Error::new(E_FAIL, "请先还原窗口或重新选择窗口"));
+            }
+            interop.CreateForWindow(HWND(id as _))?
+        }
+        Target::Screen(id, _) => interop.CreateForMonitor(HMONITOR(id as _))?,
+    };
+    Ok(item)
+}
+unsafe fn d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext, IDirect3DDevice)> {
+    let (mut dev, mut ctx) = (None, None);
+    D3D11CreateDevice(
+        None,
+        D3D_DRIVER_TYPE_HARDWARE,
+        HMODULE::default(),
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut dev),
+        None,
+        Some(&mut ctx),
+    )?;
+    let dev = dev.ok_or(Error::from(E_FAIL))?;
+    let ctx = ctx.ok_or(Error::from(E_FAIL))?;
+    let device: IDirect3DDevice =
+        CreateDirect3D11DeviceFromDXGIDevice(&dev.cast::<IDXGIDevice>()?)?.cast()?;
+    Ok((dev, ctx, device))
+}
+
+// A still uses the original BGRA surface, with no NV12 conversion or resizing.
+pub unsafe fn window_still(
+    target: Target,
+    save: impl FnOnce(u32, u32, usize, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let item = capture_item(target)?;
+    let size = item.Size()?;
+    if size.Width < 1 || size.Height < 1 || size.Width > 16384 || size.Height > 16384 {
+        return Err(Error::new(E_FAIL, "窗口尺寸无效，请还原窗口后重试。"));
+    }
+    let (dev, ctx, device) = d3d_device()?;
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, PIX, 1, size)?;
+    let session = pool.CreateCaptureSession(&item)?;
+    let result = (|| {
+        let _ = session.SetIsCursorCaptureEnabled(false);
+        session.StartCapture()?;
+        let start = std::time::Instant::now();
+        let frame = loop {
+            if !target.valid() {
+                return Err(Error::new(E_FAIL, "窗口已经关闭，请重新选择。"));
+            }
+            match pool.TryGetNextFrame() {
+                Ok(f) => break f,
+                Err(e) if e.code() == Error::empty().code() => (),
+                Err(e) => return Err(e),
+            }
+            if start.elapsed().as_secs() >= 3 {
+                return Err(Error::new(E_FAIL, "没有收到窗口画面，请还原窗口后重试。"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        };
+        if frame.ContentSize()? != size || !target.valid() {
+            frame.Close()?;
+            return Err(Error::new(E_FAIL, "窗口发生变化，请重试。"));
+        }
+        let (w, h) = (size.Width as u32, size.Height as u32);
+        let source: ID3D11Texture2D = frame
+            .Surface()?
+            .cast::<IDirect3DDxgiInterfaceAccess>()?
+            .GetInterface()?;
+        let stage = texture(&dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, true)?;
+        ctx.CopyResource(&stage, &source);
+        drop(source);
+        frame.Close()?;
+        Ok((stage, w, h))
+    })();
+    let _ = session.Close();
+    let _ = pool.Close();
+    let (stage, w, h) = result?;
+    let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+    ctx.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+    let stride = map.RowPitch as usize;
+    let pixels = std::slice::from_raw_parts(
+        map.pData.cast::<u8>(),
+        stride * (h as usize - 1) + w as usize * 4,
+    );
+    let result = save(w, h, stride, pixels);
+    ctx.Unmap(&stage, 0);
+    result
 }

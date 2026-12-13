@@ -27,15 +27,18 @@ pub struct Config {
     pub level: usize,
     pub sources: Vec<Source>,
     pub path: PathBuf,
+    pub replay: Option<crate::replay::Request>,
 }
 pub enum Event {
     Started(Instant),
+    Saved(std::result::Result<PathBuf, String>),
     Finished(std::result::Result<(), String>),
 }
 struct Writer {
     sink: IMFSinkWriter,
     v: u32,
     a: Option<u32>,
+    base: i64,
 }
 unsafe fn video_type(w: u32, h: u32, fps: u32, kind: &GUID) -> Result<IMFMediaType> {
     let t = MFCreateMediaType()?;
@@ -74,7 +77,15 @@ unsafe fn audio_type(aac: bool) -> Result<IMFMediaType> {
     Ok(t)
 }
 impl Writer {
-    unsafe fn new(c: &Config, w: u32, h: u32, hw: bool, audio: bool) -> Result<Self> {
+    unsafe fn new(
+        c: &Config,
+        w: u32,
+        h: u32,
+        hw: bool,
+        audio: bool,
+        base: i64,
+        rolling: bool,
+    ) -> Result<Self> {
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 3)?;
         let attrs = attrs.ok_or(Error::from(E_FAIL))?;
@@ -86,6 +97,9 @@ impl Writer {
         let out = video_type(w, h, c.fps, &MFVideoFormat_H264)?;
         out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate(w, h, c.fps, c.level))?;
         out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        if rolling {
+            out.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, c.fps)?;
+        }
         let v = sink.AddStream(&out)?;
         let a = if !audio {
             None
@@ -99,7 +113,7 @@ impl Writer {
             sink.SetInputMediaType(id, &audio_type(false)?, None)?;
         }
         sink.BeginWriting()?;
-        Ok(Self { sink, v, a })
+        Ok(Self { sink, v, a, base })
     }
     unsafe fn write(&self, id: u32, pts: i64, end: i64, data: &[u8]) -> Result<()> {
         let b = MFCreateMemoryBuffer(data.len() as u32)?;
@@ -110,7 +124,7 @@ impl Writer {
         b.SetCurrentLength(data.len() as u32)?;
         let sample = MFCreateSample()?;
         sample.AddBuffer(&b)?;
-        sample.SetSampleTime(pts)?;
+        sample.SetSampleTime((pts - self.base).max(0))?;
         sample.SetSampleDuration(end - pts)?;
         self.sink.WriteSample(id, &sample)
     }
@@ -166,14 +180,27 @@ unsafe fn session(mut c: Config, stop: &AtomicBool, events: &Sender<Event>) -> R
     let mut freq = 0;
     QueryPerformanceFrequency(&mut freq)?;
     let mut mix = Mix::new();
-    let writer = Writer::new(&c, cap.w, cap.h, true, !inputs.is_empty())
-        .or_else(|_| Writer::new(&c, cap.w, cap.h, false, !inputs.is_empty()))
-        .map_err(|e| {
-            Error::new(
-                e.code(),
-                format!("编码初始化失败。请尝试降低帧率或缩小范围。{e}"),
-            )
-        })?;
+    let mut ring = c
+        .replay
+        .take()
+        .map(|req| crate::replay::Ring::new(req, c.path.clone()))
+        .transpose()?;
+    if let Some(buf) = &mut ring {
+        c.path = buf.next_file()?;
+    }
+    let (w, h, audio) = (cap.w, cap.h, !inputs.is_empty());
+    let rolling = ring.is_some();
+    let build = |config: &Config, t| {
+        Writer::new(config, w, h, true, audio, t, rolling)
+            .or_else(|_| Writer::new(config, w, h, false, audio, t, rolling))
+            .map_err(|e| {
+                Error::new(
+                    e.code(),
+                    format!("编码初始化失败。请尝试降低帧率或缩小范围。{e}"),
+                )
+            })
+    };
+    let mut current = Some(build(&c, 0)?);
     let run = (|| -> Result<()> {
         let origin = qpc(freq)?;
         for input in &inputs {
@@ -186,19 +213,52 @@ unsafe fn session(mut c: Config, stop: &AtomicBool, events: &Sender<Event>) -> R
             for input in &mut inputs {
                 input.collect(&mut mix, origin, now)?;
             }
-            if next > 0 && (stop.load(Ordering::Relaxed) || !c.target.valid()) {
+            let stopping = next > 0 && (stop.load(Ordering::Relaxed) || !c.target.valid());
+            let mut first = false;
+            if let Some(buf) = &mut ring {
+                let base = current.as_ref().unwrap().base;
+                // Allow enough audio to emit an AAC packet when saving just after rotation.
+                let save = next > 0
+                    && (stopping || now - base >= TICKS / 10)
+                    && buf.request.save.swap(false, Ordering::AcqRel);
+                let rotate = now - base >= segment_ticks(buf.request.seconds);
+                if next > 0 && (save || rotate || stopping) {
+                    let old = current.take().unwrap();
+                    let cut = now.max(base + 1);
+                    old.drain(&mut mix, cut, true)?;
+                    old.sink.Finalize()?;
+                    drop(old);
+                    buf.push(c.path.clone(), base, cut);
+                    if save {
+                        buf.save(cut, audio, events);
+                    }
+                    if stopping {
+                        break;
+                    }
+                    c.path = buf.next_file()?;
+                    current = Some(build(&c, cut)?);
+                    first = true;
+                }
+            }
+            let writer = current.as_ref().unwrap();
+            if stopping {
                 writer.drain(&mut mix, now, true)?;
                 break;
             }
-            if now >= frame_time(next, c.fps) {
+            if first || now >= frame_time(next, c.fps) {
                 if next > 0 {
                     cap.read()?;
                     next = next.max(now * c.fps as i64 / TICKS);
                 }
+                let pts = if first {
+                    writer.base
+                } else {
+                    frame_time(next, c.fps)
+                };
                 writer.write(
                     writer.v,
-                    frame_time(next, c.fps),
-                    frame_time(next + 1, c.fps),
+                    pts,
+                    frame_time(next + 1, c.fps).max(pts + 1),
                     &cap.pixels,
                 )?;
                 next += 1;
@@ -215,10 +275,12 @@ unsafe fn session(mut c: Config, stop: &AtomicBool, events: &Sender<Event>) -> R
     })();
     drop(inputs);
     drop(cap);
-    writer
-        .sink
-        .Finalize()
-        .map_err(|e| Error::new(e.code(), format!("MP4 写入未完成，请检查磁盘空间。{e}")))?;
+    if let Some(writer) = current {
+        writer
+            .sink
+            .Finalize()
+            .map_err(|e| Error::new(e.code(), format!("MP4 写入未完成，请检查磁盘空间。{e}")))?;
+    }
     run
 }
 pub fn spawn(c: Config, stop: Arc<AtomicBool>, events: Sender<Event>) {

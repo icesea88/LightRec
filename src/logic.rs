@@ -226,3 +226,140 @@ mod settings_tests {
         assert_eq!(read_settings("30 2 0 120\n\n").1, None);
     }
 }
+
+pub type Region = (i32, i32, u32, u32);
+pub fn shot_rect(a: (i32, i32), b: (i32, i32)) -> Region {
+    (
+        a.0.min(b.0),
+        a.1.min(b.1),
+        a.0.abs_diff(b.0),
+        a.1.abs_diff(b.1),
+    )
+}
+pub fn read_shot_settings(text: &str) -> ((u32, u32), u32, Option<&str>) {
+    let mut lines = text.lines().skip(2);
+    let mut nums = lines
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|s| s.parse::<u32>().ok());
+    let key = match (nums.next().flatten(), nums.next().flatten()) {
+        (Some(m @ 0..=15), Some(k @ 1..=254)) if m != 0 || (112..=135).contains(&k) => (m, k),
+        _ => (0, 119),
+    };
+    let mode = nums.next().flatten().filter(|&m| m < 3).unwrap_or(1);
+    (
+        key,
+        mode,
+        lines.next().filter(|s| !s.is_empty() && !s.contains('\0')),
+    )
+}
+pub fn shot_settings(key: (u32, u32), mode: u32, folder: &str) -> String {
+    format!("{} {} {mode}\n{folder}\n", key.0, key.1)
+}
+// PNG receives opaque BGR. Ignore the unused fourth byte of a desktop DIB.
+pub fn bgr_line(src: &[u8], out: &mut [u8]) {
+    for (pix, target) in src.chunks_exact(4).zip(out.chunks_exact_mut(3)) {
+        target.copy_from_slice(&pix[..3]);
+    }
+}
+#[cfg(test)]
+mod shot_tests {
+    use super::*;
+    #[test]
+    fn preserve_odd_sizes() {
+        assert_eq!(shot_rect((310, 200), (1, 3)), (1, 3, 309, 197));
+        assert_eq!(shot_rect((2, 1), (3, 2)), (2, 1, 1, 1));
+        assert_eq!(even_rect((310, 200), (1, 3)), (1, 3, 308, 196));
+    }
+    #[test]
+    fn separate_preferences() {
+        let old = settings_text(75, 2, (6, 82), r"D:\录像 01");
+        assert_eq!(read_shot_settings(&old), ((0, 119), 1, None));
+        let full = old.clone() + &shot_settings((3, 83), 2, r"D:\图片 02");
+        assert_eq!(read_settings(&full), read_settings(&old));
+        assert_eq!(read_shot_settings(&full), ((3, 83), 2, Some(r"D:\图片 02")));
+    }
+    #[test]
+    fn invalid_shortcut_and_mode() {
+        assert_eq!(
+            read_shot_settings("60 1 0 120\nC:\\dir\n0 65 8\n"),
+            ((0, 119), 1, None)
+        );
+    }
+    #[test]
+    fn bgr_with_padded_stride() {
+        let mut rgb = [0; 9];
+        bgr_line(
+            &[1, 2, 3, 0, 4, 5, 6, 128, 7, 8, 9, 255, 0, 0, 0, 0],
+            &mut rgb,
+        );
+        assert_eq!(rgb, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+}
+
+pub fn rolling_settings(text: &str) -> (u32, (u32, u32), Option<&str>) {
+    let mut lines = text.lines().skip(4);
+    let mut fields = lines
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|s| s.parse::<u32>().ok());
+    let seconds = fields
+        .next()
+        .flatten()
+        .filter(|v| (1..=3600).contains(v))
+        .unwrap_or(60);
+    let key = match (fields.next().flatten(), fields.next().flatten()) {
+        (Some(m @ 0..=15), Some(k @ 1..=254)) if m != 0 || (112..=135).contains(&k) => (m, k),
+        _ => (0, 118),
+    };
+    (
+        seconds,
+        key,
+        lines.next().filter(|s| !s.is_empty() && !s.contains('\0')),
+    )
+}
+pub fn rolling_text(seconds: u32, key: (u32, u32), folder: &str) -> String {
+    format!("{seconds} {} {}\n{folder}\n", key.0, key.1)
+}
+pub fn keep_after(end: i64, seconds: u32) -> i64 {
+    (end - seconds as i64 * TICKS).max(0)
+}
+pub fn segment_ticks(seconds: u32) -> i64 {
+    seconds.clamp(1, 4) as i64 * TICKS
+}
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    #[test]
+    fn independent_replay_settings() {
+        let text = settings_text(30, 0, (0, 120), r"C:\A")
+            + &shot_settings((0, 119), 0, r"C:\B")
+            + &rolling_text(137, (6, 76), r"D:\精彩 回放");
+        assert_eq!(
+            rolling_settings(&text),
+            (137, (6, 76), Some(r"D:\精彩 回放"))
+        );
+        assert_eq!(read_shot_settings(&text), ((0, 119), 0, Some(r"C:\B")));
+        assert_eq!(read_settings(&text).1, Some(r"C:\A"));
+        assert_eq!(rolling_settings(""), (60, (0, 118), None));
+    }
+    #[test]
+    fn retention_limits() {
+        for seconds in [1, 3, 29, 60, 137, 3600] {
+            let step = segment_ticks(seconds);
+            let mut ring = std::collections::VecDeque::new();
+            for i in 1..=4000 {
+                let end = i * step;
+                ring.push_back(end);
+                while ring.front().is_some_and(|&t| t <= keep_after(end, seconds)) {
+                    ring.pop_front();
+                }
+                let held = end - (ring[0] - step);
+                assert!(held >= end.min(seconds as i64 * TICKS));
+                assert!(held < seconds as i64 * TICKS + step);
+            }
+        }
+    }
+}

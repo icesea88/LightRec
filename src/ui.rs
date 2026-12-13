@@ -29,6 +29,8 @@ use windows::{
 };
 mod folder;
 mod paint;
+mod rolling;
+mod shots;
 mod tray;
 unsafe fn memory(peak: bool) -> String {
     use windows::Win32::System::ProcessStatus::*;
@@ -82,6 +84,7 @@ enum Page {
     Windows,
     Apps,
     Rate,
+    Duration,
     Key,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -96,7 +99,14 @@ enum Sound {
     Only,
     None,
 }
+#[derive(PartialEq, Clone, Copy)]
+enum Kind {
+    Video,
+    Shot,
+    Replay,
+}
 struct Running {
+    replay: Option<Arc<AtomicBool>>,
     stop: Arc<AtomicBool>,
     rx: Receiver<Event>,
     start: Option<Instant>,
@@ -104,6 +114,9 @@ struct Running {
     path: PathBuf,
 }
 struct Ui {
+    tab: Kind,
+    replay: rolling::Replay,
+    shots: shots::Shots,
     tray: tray::Tray,
     hwnd: HWND,
     dpi: u32,
@@ -324,6 +337,9 @@ impl Ui {
         Self {
             hwnd,
             dpi,
+            tab: Kind::Video,
+            replay: rolling::Replay::new(hwnd, &settings),
+            shots: shots::Shots::new(hwnd, &settings, screen.clone()),
             mode: Mode::Full,
             sound: Sound::None,
             screen,
@@ -414,13 +430,21 @@ impl Ui {
         self.page = page;
     }
     unsafe fn begin_area(&mut self) {
-        let r = self.screen.rect;
+        let r = if self.shots.selecting {
+            self.shots.screen.rect
+        } else {
+            self.screen.rect
+        };
         self.drag = None;
         self.page = Page::Home;
         let Ok(h) = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             OVER,
-            w!("框选录制范围"),
+            if self.shots.selecting {
+                w!("框选截图范围")
+            } else {
+                w!("框选录制范围")
+            },
             WS_POPUP,
             r.left,
             r.top,
@@ -435,6 +459,7 @@ impl Ui {
             return;
         };
         self.overlay = h;
+        SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
         SetLayeredWindowAttributes(h, COLORREF(0xff00ff), 152, LWA_ALPHA | LWA_COLORKEY);
         ShowWindow(self.hwnd, SW_HIDE);
         ShowWindow(h, SW_SHOW);
@@ -457,6 +482,10 @@ impl Ui {
         }
         ReleaseCapture();
         DestroyWindow(h);
+        if self.shots.selecting {
+            self.finish_selection(accept);
+            return;
+        }
         ShowWindow(self.hwnd, SW_SHOW);
         SetForegroundWindow(self.hwnd);
         if let (true, Some(a)) = (accept, self.drag.take()) {
@@ -470,12 +499,33 @@ impl Ui {
         }
         InvalidateRect(self.hwnd, None, false);
     }
-    unsafe fn toggle(&mut self) {
+    fn shortcut(&self) -> ((u32, u32), bool, i32) {
+        match self.tab {
+            Kind::Video => (self.key, self.bound, 1),
+            Kind::Shot => (self.shots.key, self.shots.bound, 2),
+            Kind::Replay => (self.replay.key, self.replay.bound, 3),
+        }
+    }
+    fn presets(&self) -> [u32; 6] {
+        if self.page == Page::Duration {
+            [15, 30, 60, 120, 180, 300]
+        } else {
+            [15, 24, 30, 48, 60, 120]
+        }
+    }
+    unsafe fn toggle(&mut self, rolling: bool) {
+        if self.run.is_some() && self.rolling() != rolling {
+            return;
+        }
         if let Some(r) = &self.run {
             r.stop.store(true, Ordering::Relaxed);
             return;
         }
-        if self.page != Page::Home || !self.overlay.is_invalid() {
+        if self.page != Page::Home
+            || !self.overlay.is_invalid()
+            || self.shots.busy()
+            || self.shots.quitting
+        {
             return;
         }
         let target = match self.mode {
@@ -531,7 +581,11 @@ impl Ui {
         if self.mic {
             sources.push(Source::Mic)
         }
-        if let Err(e) = std::fs::create_dir_all(&self.folder) {
+        if let Err(e) = std::fs::create_dir_all(if rolling {
+            &self.replay.folder
+        } else {
+            &self.folder
+        }) {
             message(self.hwnd, &e.to_string());
             return;
         }
@@ -540,14 +594,20 @@ impl Ui {
             "LightRec_{:04}{:02}{:02}_{:02}{:02}{:02}_{:03}.mp4",
             t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
         ));
-        if path.exists() {
+        if !rolling && path.exists() {
             message(self.hwnd, "文件已存在，请重试");
             return;
         }
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         self.note.clear();
+        let replay = rolling.then(|| Arc::new(AtomicBool::new(false)));
+        if rolling {
+            self.replay.saving = false;
+            self.replay.note.clear();
+        }
         self.run = Some(Running {
+            replay: replay.clone(),
             stop: stop.clone(),
             rx,
             start: None,
@@ -556,7 +616,7 @@ impl Ui {
         });
         SetTimer(self.hwnd, 1, 180, None);
         SetWindowTextW(self.hwnd, w!("准备录制  ·  轻录"));
-        if self.bound && self.mode != Mode::Window && !self.hide_to_tray(false) {
+        if !rolling && self.bound && self.mode != Mode::Window && !self.hide_to_tray(false) {
             ShowWindow(self.hwnd, SW_MINIMIZE);
         }
         record::spawn(
@@ -565,31 +625,72 @@ impl Ui {
                 fps: self.fps,
                 level: self.level,
                 sources,
-                path,
+                replay: replay.map(|save| crate::replay::Request {
+                    save,
+                    seconds: self.replay.seconds,
+                }),
+                path: if rolling {
+                    self.replay.folder.clone()
+                } else {
+                    path
+                },
             },
             stop,
             tx,
         );
     }
     unsafe fn tick(&mut self) {
-        let Some(r) = &mut self.run else { return };
-        while let Ok(event) = r.rx.try_recv() {
+        while let Some(event) = self.run.as_ref().and_then(|r| r.rx.try_recv().ok()) {
             match event {
-                Event::Started(at) => r.start = Some(at),
+                Event::Started(at) => self.run.as_mut().unwrap().start = Some(at),
+                Event::Saved(res) => {
+                    self.replay.saving = false;
+                    match res {
+                        Ok(path) => {
+                            self.replay.note = format!(
+                                "已保存   {}",
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            );
+                            if !IsWindowVisible(self.hwnd).as_bool() || self.tab != Kind::Replay {
+                                self.notify("回放已保存", &path);
+                            }
+                        }
+                        Err(e) => {
+                            self.replay.note = "回放保存失败".into();
+                            self.restore();
+                            message(self.hwnd, &format!("回放保存失败。\n{e}"))
+                        }
+                    }
+                }
                 Event::Finished(result) => {
                     KillTimer(self.hwnd, 1);
                     SetWindowTextW(self.hwnd, w!("轻录  ·  LightRec"));
                     let r = self.run.take().unwrap();
                     self.refresh_tray(false);
                     if result.is_err() || (!self.tray.manual && !r.closing) {
-                        self.restore();
+                        if self.shots.busy() {
+                            self.shots.return_to_panel = true;
+                        } else {
+                            self.restore();
+                        }
                     }
                     if let Err(e) = result {
-                        self.note = "录制中断，请检查输出目录".into();
-                        message(
-                            self.hwnd,
-                            &format!("{e}\n\n如已开始写入，可在“打开目录”中检查文件。"),
-                        );
+                        if r.replay.is_some() {
+                            self.replay.saving = false;
+                            self.replay.note = "回放已中断，已保存的视频仍在回放目录".into();
+                            message(self.hwnd, &format!("回放已中断。\n{e}"));
+                        } else {
+                            self.note = "录制中断，请检查输出目录".into();
+                            message(
+                                self.hwnd,
+                                &format!("{e}\n\n如已开始写入，可在“打开目录”中检查文件。"),
+                            );
+                        }
+                    } else if r.replay.is_some() {
+                        self.replay.saving = false;
+                        if self.replay.note.is_empty() {
+                            self.replay.note = "回放已关闭，临时片段已清理".into();
+                        }
                     } else if r.start.is_some() && r.path.metadata().is_ok_and(|f| f.len() > 0) {
                         self.note = format!(
                             "已保存   {}   ·   进程峰值 {}",
@@ -599,7 +700,7 @@ impl Ui {
                     } else {
                         self.note = "录制已取消".into()
                     }
-                    if r.closing {
+                    if r.closing && self.shots.work.is_none() {
                         PostQuitMessage(0)
                     }
                     break;
@@ -609,6 +710,9 @@ impl Ui {
     }
     unsafe fn click(&mut self, x: i32, y: i32) {
         let hit = |a: i32, b: i32, w: i32, h: i32| x >= a && x < a + w && y >= b && y < b + h;
+        if self.shots.busy() {
+            return;
+        }
         let done = hit(363, 568, 149, 50);
         if self.page != Page::Home {
             if hit(24, 568, 116, 50) {
@@ -617,8 +721,8 @@ impl Ui {
             }
             match self.page {
                 Page::Key => return,
-                Page::Rate => {
-                    for (i, n) in [15, 24, 30, 48, 60, 120].into_iter().enumerate() {
+                Page::Rate | Page::Duration => {
+                    for (i, n) in self.presets().into_iter().enumerate() {
                         if hit(48 + i as i32 % 3 * 150, 260 + i as i32 / 3 * 64, 138, 52) {
                             self.typed = n.to_string();
                         }
@@ -640,6 +744,21 @@ impl Ui {
                             return;
                         }
                         match self.page {
+                            Page::Screens if self.tab == Kind::Shot => {
+                                self.shots.screen = self.monitors[i].clone();
+                                self.shots.note.clear();
+                                self.page = Page::Home;
+                            }
+                            Page::Windows if self.tab == Kind::Shot => {
+                                self.shots.window = Some(self.windows[i].clone());
+                                self.shots.mode = Mode::Window;
+                                self.shots.note.clear();
+                                self.save();
+                                self.page = Page::Home;
+                                if std::mem::take(&mut self.shots.capture_on_pick) {
+                                    self.start_shot();
+                                }
+                            }
                             Page::Screens => {
                                 self.screen = self.monitors[i].clone();
                                 self.area = None;
@@ -682,8 +801,28 @@ impl Ui {
             }
             return;
         }
+        if hit(128, 18, 186, 48) {
+            self.tab = match (x - 128) / 62 {
+                0 => Kind::Video,
+                1 => Kind::Shot,
+                _ => Kind::Replay,
+            };
+            return;
+        }
+        if self.tab == Kind::Shot {
+            self.shot_click(x, y);
+            return;
+        }
+        if self.tab == Kind::Replay && !(98..218).contains(&y) {
+            self.replay_click(x, y);
+            return;
+        }
         if hit(24, 550, 488, 52) {
-            self.toggle();
+            if self.rolling() {
+                self.tab = Kind::Replay;
+            } else {
+                self.toggle(false);
+            }
             return;
         }
         if hit(405, 462, 107, 40) {
@@ -693,14 +832,14 @@ impl Ui {
             return;
         }
         if hit(405, 502, 107, 40) {
-            self.open_folder();
+            self.open_folder(Kind::Video);
             return;
         }
         if self.run.is_some() {
             return;
         }
         if hit(24, 502, 381, 40) {
-            self.select_folder();
+            self.select_folder(Kind::Video);
             return;
         }
         self.note.clear();
@@ -753,6 +892,18 @@ impl Ui {
             self.page = Page::Home;
             return;
         }
+        if self.page == Page::Duration {
+            match self.typed.parse::<u32>() {
+                Ok(n @ 1..=3600) => {
+                    self.replay.seconds = n;
+                    self.replay.note.clear();
+                    self.page = Page::Home;
+                    self.save();
+                }
+                _ => message(self.hwnd, "请输入 1 到 3600 之间的秒数。"),
+            }
+            return;
+        }
         match self.typed.parse::<u32>() {
             Ok(n @ 1..=120) => {
                 self.fps = n;
@@ -785,32 +936,59 @@ impl Ui {
                     );
                     return;
                 }
-                if self.bound {
-                    UnregisterHotKey(self.hwnd, 1);
+                let (id, key, bound, others) = match self.tab {
+                    Kind::Shot => (
+                        2,
+                        &mut self.shots.key,
+                        &mut self.shots.bound,
+                        [self.key, self.replay.key],
+                    ),
+                    Kind::Replay => (
+                        3,
+                        &mut self.replay.key,
+                        &mut self.replay.bound,
+                        [self.key, self.shots.key],
+                    ),
+                    Kind::Video => (
+                        1,
+                        &mut self.key,
+                        &mut self.bound,
+                        [self.shots.key, self.replay.key],
+                    ),
+                };
+                if others.contains(&(mods, k)) {
+                    message(self.hwnd, "录屏、截图和回放需要使用不同的快捷键。");
+                    return;
                 }
-                if RegisterHotKey(self.hwnd, 1, MOD_NOREPEAT | HOT_KEY_MODIFIERS(mods), k).is_ok() {
-                    self.bound = true;
-                    self.key = (mods, k);
+                if *bound {
+                    UnregisterHotKey(self.hwnd, id);
+                }
+                if RegisterHotKey(self.hwnd, id, MOD_NOREPEAT | HOT_KEY_MODIFIERS(mods), k).is_ok()
+                {
+                    *key = (mods, k);
+                    *bound = true;
                     self.page = Page::Home;
+                    self.note.clear();
+                    self.shots.note.clear();
                     self.save();
                 } else {
-                    self.bound = RegisterHotKey(
+                    *bound = RegisterHotKey(
                         self.hwnd,
-                        1,
-                        MOD_NOREPEAT | HOT_KEY_MODIFIERS(self.key.0),
-                        self.key.1,
+                        id,
+                        MOD_NOREPEAT | HOT_KEY_MODIFIERS(key.0),
+                        key.1,
                     )
                     .is_ok();
                     message(self.hwnd, "该快捷键已被占用，请换一个组合。")
                 }
             }
-            Page::Rate => match k {
+            Page::Rate | Page::Duration => match k {
                 8 => {
                     self.typed.pop();
                 }
                 13 => self.confirm_rate(),
                 48..=57 | 96..=105 => {
-                    if self.typed.len() >= 3 {
+                    if self.typed.len() >= if self.page == Page::Duration { 4 } else { 3 } {
                         self.typed.clear()
                     }
                     self.typed.push(char::from(
@@ -825,7 +1003,11 @@ impl Ui {
     unsafe fn handle(&mut self, h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
         if h == self.overlay {
             let (x, y) = pt(l);
-            let r = self.screen.rect;
+            let r = if self.shots.selecting {
+                self.shots.screen.rect
+            } else {
+                self.screen.rect
+            };
             let p = (x.clamp(0, r.right - r.left), y.clamp(0, r.bottom - r.top));
             match msg {
                 WM_LBUTTONDOWN => {
@@ -865,6 +1047,7 @@ impl Ui {
             if !self.refresh_tray(true)
                 && !IsWindowVisible(h).as_bool()
                 && self.overlay.is_invalid()
+                && !self.shots.busy()
             {
                 self.restore();
             }
@@ -896,11 +1079,19 @@ impl Ui {
             },
             tray::COMMAND => self.tray_command(w.0),
             WM_LBUTTONUP => self.click(p.0, p.1),
-            WM_HOTKEY if w.0 == 1 => {
+            WM_HOTKEY if matches!(w.0, 1 | 2 | 3) => {
                 if self.page == Page::Key {
-                    self.page = Page::Home
-                } else {
-                    self.toggle()
+                    if w.0 as i32 == self.shortcut().2 {
+                        self.page = Page::Home;
+                    } else {
+                        message(self.hwnd, "录屏、截图和回放需要使用不同的快捷键。")
+                    }
+                } else if w.0 == 2 {
+                    self.start_shot()
+                } else if w.0 == 3 {
+                    self.save_clip()
+                } else if !self.rolling() {
+                    self.toggle(false)
                 }
             }
             WM_MOUSEWHEEL => {
@@ -912,6 +1103,7 @@ impl Ui {
                 };
             }
             WM_KEYDOWN | WM_SYSKEYDOWN if self.page != Page::Home => self.keydown(w.0 as u32),
+            WM_TIMER if w.0 == 2 => self.check_shot(),
             WM_TIMER => {
                 if IsIconic(h).as_bool() && self.run.is_none() {
                     return true;
@@ -930,7 +1122,14 @@ impl Ui {
                                 t % 60
                             )
                         };
-                        SetWindowTextW(h, &HSTRING::from(label));
+                        SetWindowTextW(
+                            h,
+                            &HSTRING::from(if self.rolling() {
+                                label.replace("录制中", "回放中")
+                            } else {
+                                label
+                            }),
+                        );
                     }
                 }
             }
@@ -953,10 +1152,15 @@ impl Ui {
                 }
             }
             EXIT => {
+                self.shots.quitting = true;
+                if self.shots.selecting {
+                    self.end_area(false);
+                }
+
                 if let Some(job) = &mut self.run {
                     job.closing = true;
                     job.stop.store(true, Ordering::Relaxed);
-                } else {
+                } else if self.shots.work.is_none() {
                     PostQuitMessage(0);
                 }
             }
@@ -969,6 +1173,7 @@ impl Ui {
             if !self.refresh_tray(false)
                 && !IsWindowVisible(h).as_bool()
                 && self.overlay.is_invalid()
+                && !self.shots.busy()
             {
                 self.restore();
             }
@@ -1054,6 +1259,8 @@ unsafe fn app() -> Result<()> {
         }
     });
     UnregisterHotKey(h, 1);
+    UnregisterHotKey(h, 2);
+    UnregisterHotKey(h, 3);
     DestroyWindow(h);
     Ok(())
 }
