@@ -1,6 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=lightrec.ico");
+    println!("cargo:rerun-if-changed=recording.ico");
     println!("cargo:rerun-if-changed=lightrec.rc");
     if env::var("CARGO_CFG_TARGET_OS").unwrap() != "windows" {
         return;

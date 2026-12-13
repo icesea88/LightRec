@@ -181,3 +181,48 @@ fn resize() {
     assert_eq!(&out[..8], &[16, 16, 235, 235, 16, 16, 16, 16]);
     assert!(out[64..].iter().all(|&v| v == 128));
 }
+
+// Keep the v0.1.0 numeric line intact. The second line is one complete path.
+pub fn read_settings(text: &str) -> (Vec<u32>, Option<&str>) {
+    let mut lines = text.lines();
+    let numbers = lines
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map_while(|n| n.parse().ok())
+        .take(4)
+        .collect();
+    (
+        numbers,
+        lines.next().filter(|s| !s.is_empty() && !s.contains('\0')),
+    )
+}
+pub fn settings_text(fps: u32, level: usize, key: (u32, u32), folder: &str) -> String {
+    format!("{fps} {level} {} {}\n{folder}\n", key.0, key.1)
+}
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    #[test]
+    fn upgrade_keeps_legacy_values() {
+        assert_eq!(read_settings("75 2 6 82"), (vec![75, 2, 6, 82], None));
+    }
+    #[test]
+    fn folder_round_trip() {
+        for path in [r"D:\我的录像 2026\项目 01", r"\\NAS\video projects", r"E:\"] {
+            let text = settings_text(60, 1, (0, 120), path);
+            assert_eq!(
+                read_settings(&text.replace('\n', "\r\n")),
+                (vec![60, 1, 0, 120], Some(path))
+            );
+        }
+    }
+    #[test]
+    fn incomplete_settings_keep_path_separate() {
+        assert_eq!(
+            read_settings("30 2\nD:\\temp 42 77"),
+            (vec![30, 2], Some("D:\\temp 42 77"))
+        );
+        assert_eq!(read_settings("30 2 0 120\n\n").1, None);
+    }
+}

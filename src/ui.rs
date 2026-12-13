@@ -27,7 +27,9 @@ use windows::{
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
+mod folder;
 mod paint;
+mod tray;
 unsafe fn memory(peak: bool) -> String {
     use windows::Win32::System::ProcessStatus::*;
     let mut m = PROCESS_MEMORY_COUNTERS::default();
@@ -48,7 +50,7 @@ unsafe fn memory(peak: bool) -> String {
     format!("{} MiB", bytes.div_ceil(1048576))
 }
 const WIDTH: i32 = 536;
-const HEIGHT: i32 = 604;
+const HEIGHT: i32 = 644;
 const ROWS: usize = 9;
 const MAIN: PCWSTR = w!("LightRec.Main");
 const OVER: PCWSTR = w!("LightRec.Area");
@@ -102,6 +104,7 @@ struct Running {
     path: PathBuf,
 }
 struct Ui {
+    tray: tray::Tray,
     hwnd: HWND,
     dpi: u32,
     mode: Mode,
@@ -306,12 +309,13 @@ unsafe fn message(hwnd: HWND, s: &str) {
     );
 }
 impl Ui {
-    unsafe fn init(hwnd: HWND, screen: Screen, dpi: u32) -> Self {
-        let v: Vec<u32> = std::fs::read_to_string(prefs())
-            .unwrap_or_default()
-            .split_whitespace()
-            .filter_map(|s| s.parse().ok())
-            .collect();
+    unsafe fn init(hwnd: HWND, screen: Screen, dpi: u32, tray: tray::Tray) -> Self {
+        let settings = std::fs::read_to_string(prefs()).unwrap_or_default();
+        let (v, folder) = read_settings(&settings);
+        let folder = folder
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| known(&FOLDERID_Videos).join("LightRec"));
         let key = (
             v.get(2).copied().unwrap_or(0) & 15,
             v.get(3).copied().unwrap_or(120).clamp(1, 254),
@@ -338,7 +342,8 @@ impl Ui {
             typed: String::new(),
             key,
             bound,
-            folder: known(&FOLDERID_Videos).join("LightRec"),
+            folder,
+            tray,
             note: if bound {
                 String::new()
             } else {
@@ -350,16 +355,6 @@ impl Ui {
             drag: None,
             end: (0, 0),
         }
-    }
-    unsafe fn save(&self) {
-        let path = prefs();
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d);
-        }
-        std::fs::write(
-            path,
-            format!("{} {} {} {}", self.fps, self.level, self.key.0, self.key.1),
-        );
     }
     fn count(&self) -> usize {
         match self.page {
@@ -561,7 +556,7 @@ impl Ui {
         });
         SetTimer(self.hwnd, 1, 180, None);
         SetWindowTextW(self.hwnd, w!("准备录制  ·  轻录"));
-        if self.bound && self.mode != Mode::Window {
+        if self.bound && self.mode != Mode::Window && !self.hide_to_tray(false) {
             ShowWindow(self.hwnd, SW_MINIMIZE);
         }
         record::spawn(
@@ -585,7 +580,10 @@ impl Ui {
                     KillTimer(self.hwnd, 1);
                     SetWindowTextW(self.hwnd, w!("轻录  ·  LightRec"));
                     let r = self.run.take().unwrap();
-                    ShowWindow(self.hwnd, SW_RESTORE);
+                    self.refresh_tray(false);
+                    if result.is_err() || (!self.tray.manual && !r.closing) {
+                        self.restore();
+                    }
                     if let Err(e) = result {
                         self.note = "录制中断，请检查输出目录".into();
                         message(
@@ -611,9 +609,9 @@ impl Ui {
     }
     unsafe fn click(&mut self, x: i32, y: i32) {
         let hit = |a: i32, b: i32, w: i32, h: i32| x >= a && x < a + w && y >= b && y < b + h;
-        let done = hit(363, 528, 149, 50);
+        let done = hit(363, 568, 149, 50);
         if self.page != Page::Home {
-            if hit(24, 528, 116, 50) {
+            if hit(24, 568, 116, 50) {
                 self.page = Page::Home;
                 return;
             }
@@ -630,10 +628,10 @@ impl Ui {
                     }
                 }
                 _ => {
-                    if hit(155, 528, 90, 50) {
+                    if hit(155, 568, 90, 50) {
                         self.scroll = self.scroll.saturating_sub(ROWS);
                     }
-                    if hit(251, 528, 90, 50) {
+                    if hit(251, 568, 90, 50) {
                         self.scroll = (self.scroll + ROWS).min(self.count().saturating_sub(ROWS));
                     }
                     if hit(24, 99, 488, 45 * ROWS as i32) {
@@ -684,22 +682,25 @@ impl Ui {
             }
             return;
         }
-        if hit(24, 510, 488, 52) {
+        if hit(24, 550, 488, 52) {
             self.toggle();
             return;
         }
-        if hit(406, 462, 106, 40) {
-            std::fs::create_dir_all(&self.folder);
-            if std::process::Command::new("explorer.exe")
-                .arg(&self.folder)
-                .spawn()
-                .is_err()
-            {
-                message(self.hwnd, &self.folder.display().to_string())
+        if hit(405, 462, 107, 40) {
+            if !self.hide_to_tray(true) {
+                ShowWindow(self.hwnd, SW_MINIMIZE);
             }
             return;
         }
+        if hit(405, 502, 107, 40) {
+            self.open_folder();
+            return;
+        }
         if self.run.is_some() {
+            return;
+        }
+        if hit(24, 502, 381, 40) {
+            self.select_folder();
             return;
         }
         self.note.clear();
@@ -860,6 +861,15 @@ impl Ui {
         if h != self.hwnd {
             return false;
         }
+        if msg != 0 && msg == self.tray.restart {
+            if !self.refresh_tray(true)
+                && !IsWindowVisible(h).as_bool()
+                && self.overlay.is_invalid()
+            {
+                self.restore();
+            }
+            return true;
+        }
         let (x, y) = pt(l);
         let p = (x * 96 / self.dpi as i32, y * 96 / self.dpi as i32);
         match msg {
@@ -873,6 +883,18 @@ impl Ui {
                 }
                 self.hover = p;
             }
+            WM_SYSCOMMAND if w.0 & 0xfff0 == SC_MINIMIZE as usize => {
+                return self.hide_to_tray(true)
+            }
+            WM_SIZE if w.0 == SIZE_MINIMIZED as usize => return self.hide_to_tray(true),
+            tray::CALLBACK if w.0 == 1 && self.overlay.is_invalid() => match l.0 as u32 {
+                WM_LBUTTONUP => self.restore(),
+                WM_RBUTTONUP => {
+                    PostMessageW(h, tray::MENU, WPARAM(0), LPARAM(0));
+                }
+                _ => return true,
+            },
+            tray::COMMAND => self.tray_command(w.0),
             WM_LBUTTONUP => self.click(p.0, p.1),
             WM_HOTKEY if w.0 == 1 => {
                 if self.page == Page::Key {
@@ -940,11 +962,28 @@ impl Ui {
             }
             _ => return false,
         }
-        InvalidateRect(h, None, false);
+        if matches!(
+            msg,
+            WM_TIMER | WM_HOTKEY | WM_LBUTTONUP | WM_KEYDOWN | WM_SYSKEYDOWN | tray::COMMAND | EXIT
+        ) {
+            if !self.refresh_tray(false)
+                && !IsWindowVisible(h).as_bool()
+                && self.overlay.is_invalid()
+            {
+                self.restore();
+            }
+        }
+        if IsWindowVisible(h).as_bool() {
+            InvalidateRect(h, None, false);
+        }
         true
     }
 }
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == tray::MENU {
+        tray::show_menu(h);
+        return LRESULT(0);
+    }
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
     }
@@ -964,7 +1003,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
 unsafe fn app() -> Result<()> {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let inst: HINSTANCE = GetModuleHandleW(None)?.into();
-    let icon = LoadIconW(inst, PCWSTR(101 as *const u16)).unwrap_or_default();
+    let icon =
+        LoadIconW(inst, PCWSTR(101 as *const u16)).or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
     for (class, cursor) in [(MAIN, IDC_ARROW), (OVER, IDC_CROSS)] {
         let wc = WNDCLASSW {
             hInstance: inst,
@@ -998,7 +1038,8 @@ unsafe fn app() -> Result<()> {
         inst,
         None,
     )?;
-    let ui = Ui::init(h, screen, dpi);
+    let mut ui = Ui::init(h, screen, dpi, tray::Tray::new(inst, icon));
+    ui.refresh_tray(true);
     STATE.with(|s| *s.borrow_mut() = Some(ui));
     SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
     ShowWindow(h, SW_SHOW);
@@ -1007,6 +1048,11 @@ unsafe fn app() -> Result<()> {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    STATE.with(|s| {
+        if let Some(mut ui) = s.borrow_mut().take() {
+            ui.tray.remove(h);
+        }
+    });
     UnregisterHotKey(h, 1);
     DestroyWindow(h);
     Ok(())

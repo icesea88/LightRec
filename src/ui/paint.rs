@@ -74,7 +74,11 @@ impl Canvas {
             &mut rect,
             DT_VCENTER
                 | DT_SINGLELINE
-                | DT_END_ELLIPSIS
+                | if txt.contains('\\') {
+                    DT_PATH_ELLIPSIS | DT_END_ELLIPSIS
+                } else {
+                    DT_END_ELLIPSIS
+                }
                 | DT_NOPREFIX
                 | if center { DT_CENTER } else { DT_LEFT },
         );
@@ -286,11 +290,35 @@ impl Canvas {
             true,
             false,
         );
-        self.text("打开目录", 405, 464, 106, 36, 14, BLUE, true, true);
-        let hot = (24..512).contains(&u.hover.0) && (510..562).contains(&u.hover.1);
+        self.text("收至托盘", 405, 464, 106, 36, 14, BLUE, true, true);
+        self.text("保存到", 28, 504, 80, 36, 14, SUB, false, false);
+        self.text(
+            &u.folder.to_string_lossy(),
+            107,
+            504,
+            214,
+            36,
+            14,
+            INK,
+            false,
+            false,
+        );
+        self.text(
+            "更改目录",
+            323,
+            504,
+            82,
+            36,
+            14,
+            if rec.is_none() { BLUE } else { SUB },
+            true,
+            true,
+        );
+        self.text("打开目录", 405, 504, 106, 36, 14, BLUE, true, true);
+        let hot = (24..512).contains(&u.hover.0) && (550..602).contains(&u.hover.1);
         self.tile(
             24,
-            510,
+            550,
             488,
             52,
             12,
@@ -302,7 +330,7 @@ impl Canvas {
                 BLUE
             },
         );
-        self.tile(211, 528, 16, 16, if rec.is_some() { 3 } else { 8 }, PAPER);
+        self.tile(211, 568, 16, 16, if rec.is_some() { 3 } else { 8 }, PAPER);
         self.text(
             if rec.is_some() {
                 "停止录制"
@@ -310,7 +338,7 @@ impl Canvas {
                 "开始录制"
             },
             238,
-            510,
+            550,
             105,
             52,
             18,
@@ -329,9 +357,9 @@ impl Canvas {
         } else if u.mode == Mode::Window {
             "可被其他窗口遮挡，最小化可能使画面暂停".into()
         } else {
-            format!("MP4    ·    H.264    ·    {}", u.folder.display())
+            "MP4    ·    H.264    ·    最小化后可在系统托盘中控制录制".into()
         };
-        self.text(&note, 24, 566, 488, 32, 13, SUB, false, true);
+        self.text(&note, 24, 606, 488, 32, 13, SUB, false, true);
     }
     unsafe fn page(&self, u: &Ui) {
         let (name, hint) = match u.page {
@@ -350,7 +378,7 @@ impl Canvas {
         self.text(name, 26, 18, 470, 40, 23, INK, true, false);
         self.text(hint, 26, 58, 488, 30, 14, SUB, false, false);
         self.tile(24, 99, 488, 405, 14, PAPER);
-        self.btn(u, "返回", 24, 528, 116, 50, false);
+        self.btn(u, "返回", 24, 568, 116, 50, false);
         if u.page == Page::Key {
             self.text(
                 &format!("当前按键    {}", key_label(u.key)),
@@ -486,8 +514,8 @@ impl Canvas {
                 );
             }
             if u.count() > ROWS {
-                self.btn(u, "上一页", 155, 528, 90, 50, false);
-                self.btn(u, "下一页", 251, 528, 90, 50, false);
+                self.btn(u, "上一页", 155, 568, 90, 50, false);
+                self.btn(u, "下一页", 251, 568, 90, 50, false);
                 self.text(
                     &format!(
                         "{}–{} / {}",
@@ -506,14 +534,14 @@ impl Canvas {
                 );
             }
         }
-        self.tile(363, 528, 149, 50, 10, BLUE);
+        self.tile(363, 568, 149, 50, 10, BLUE);
         self.text(
             match u.page {
                 Page::Apps | Page::Rate => "确定",
                 _ => "刷新",
             },
             363,
-            528,
+            568,
             149,
             50,
             16,
